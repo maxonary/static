@@ -12,7 +12,11 @@
     NSStatusItem* statusItem;
     AudioDeviceID forcedInputID;
     NSUserDefaults* defaults;
-    NSMutableDictionary* itemsToIDS;
+    NSString *preferredInputUID;
+    NSString *preferredInputName;
+    NSArray<NSDictionary *> *availableInputs;
+    NSString *lockStatus;
+    NSTimer *lockTimer;
     NSMenuItem *startupItem;
     NSMenuItem *muteItem;
     NSMenuItem *volumeLabelItem;
@@ -22,6 +26,9 @@
 @property (weak) IBOutlet NSWindow *window;
 
 - (void)listDevices;
+- (void)registerAudioListeners;
+- (void)pollInputLock;
+- (void)rebuildMenu;
 
 @end
 
@@ -35,11 +42,15 @@ OSStatus callbackFunction(  AudioObjectID inObjectID,
                             void *inClientData)
 {
 
-    printf( "default input device changed" );
+    BOOL restarted = NO;
+    for (UInt32 i = 0; i < inNumberAddresses; i++) {
+        if (inAddresses[i].mSelector == kAudioHardwarePropertyServiceRestarted) restarted = YES;
+    }
     // CoreAudio may call back off-main or while we are changing the input.
     // Always enqueue so menu construction cannot overlap or re-enter itself.
     AppDelegate *delegate = (__bridge AppDelegate *)inClientData;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (restarted) [delegate registerAudioListeners];
         [delegate listDevices];
     });
 
@@ -55,20 +66,9 @@ OSStatus callbackFunction(  AudioObjectID inObjectID,
 
     defaults = [ NSUserDefaults standardUserDefaults ];
 
-    itemsToIDS = [ NSMutableDictionary dictionary ];
-
-
-    NSUserDefaults *prefs = [NSUserDefaults standardUserDefaults];
-    NSInteger readenId = [prefs integerForKey: @"Device"];
-
-    if (readenId == 0) {
-        readenId = UINT32_MAX;
-        [prefs setInteger:readenId forKey: @"Device"];
-    }
-
-    forcedInputID = (UInt32)readenId; // Explicit cast to UInt32
-
-    NSLog(@"Loaded device from UserDefaults: %d", forcedInputID);
+    preferredInputUID = [defaults stringForKey:@"PreferredInputUID"];
+    preferredInputName = [defaults stringForKey:@"PreferredInputName"];
+    forcedInputID = kAudioDeviceUnknown;
 
     statusItem = [ [ NSStatusBar systemStatusBar ] statusItemWithLength : NSVariableStatusItemLength ];
     statusItem.button.toolTip = @"static — locks your microphone input";
@@ -91,96 +91,199 @@ OSStatus callbackFunction(  AudioObjectID inObjectID,
         name:@"com.maxonary.static.showIcon"
         object:nil];
 
-    // add listener for detecting when input device is changed
-
-    AudioObjectPropertyAddress inputDeviceAddress = {
-        kAudioHardwarePropertyDefaultInputDevice,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-
-    AudioObjectAddPropertyListener(
-        kAudioObjectSystemObject,
-        &inputDeviceAddress,
-        &callbackFunction,
-        (__bridge  void* ) self );
-
-   AudioObjectPropertyAddress runLoopAddress = {
-        kAudioHardwarePropertyRunLoop,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-
-    CFRunLoopRef runLoop = NULL;
-
-    UInt32 size = sizeof(CFRunLoopRef);
-
-    AudioObjectSetPropertyData(
-        kAudioObjectSystemObject,
-        &runLoopAddress,
-        0,
-        NULL,
-        size,
-        &runLoop);
-
-     [ self listDevices ];
-
+    [self registerAudioListeners];
+    [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self
+        selector:@selector(audioDidWake:) name:NSWorkspaceDidWakeNotification object:nil];
+    // Notifications handle normal switching; polling recovers missed events and
+    // retries transient failures while Bluetooth devices or coreaudiod settle.
+    __weak AppDelegate *weakSelf = self;
+    lockTimer = [NSTimer timerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *timer) {
+        [weakSelf pollInputLock];
+    }];
+    lockTimer.tolerance = 0.25;
+    [[NSRunLoop mainRunLoop] addTimer:lockTimer forMode:NSRunLoopCommonModes];
+    [self listDevices];
 }
 
+static const AudioObjectPropertySelector lockSelectors[] = {
+    kAudioHardwarePropertyDefaultInputDevice,
+    kAudioHardwarePropertyDevices,
+    kAudioHardwarePropertyServiceRestarted
+};
 
-- ( void ) deviceSelected : ( NSMenuItem* ) item
+- (void)registerAudioListeners
 {
-
-    NSNumber* number = itemsToIDS[ item.title ];
-
-    if ( number != nil )
-    {
-
-        AudioDeviceID newId = [ number unsignedIntValue ];
-
-        NSLog( @"switching to new device : %u" , newId );
-
-        forcedInputID = newId;
-
-        NSUserDefaults *prefs = [NSUserDefaults standardUserDefaults];
-        [prefs setInteger:newId forKey: @"Device"];
-        NSLog(@"Saved device from UserDefaults: %d", forcedInputID);
-
-        // NEW: Use AudioObjectSetPropertyData instead of AudioHardwareSetProperty
-        AudioObjectPropertyAddress defaultInputAddress = {
-            kAudioHardwarePropertyDefaultInputDevice,
-            kAudioObjectPropertyScopeGlobal,
-            kAudioObjectPropertyElementMain
-        };
-
-        UInt32 dataSize = sizeof(UInt32);
-        AudioObjectSetPropertyData(
-            kAudioObjectSystemObject,
-            &defaultInputAddress,
-            0,
-            NULL,
-            dataSize,
-            &forcedInputID
-        );
-
-        // show forcing
-
-        [ menu
-            insertItemWithTitle : @"locking..."
-            action : NULL
-            keyEquivalent : @""
-            atIndex : 2 ];
-
+    for (NSUInteger i = 0; i < sizeof(lockSelectors) / sizeof(lockSelectors[0]); i++) {
+        AudioObjectPropertyAddress address = {lockSelectors[i], kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &address, callbackFunction, (__bridge void *)self);
+        OSStatus result = AudioObjectAddPropertyListener(kAudioObjectSystemObject, &address, callbackFunction, (__bridge void *)self);
+        if (result != noErr) NSLog(@"Microphone listener registration failed: %d", result);
     }
+}
 
+- (void)audioDidWake:(NSNotification *)notification
+{
+    [self registerAudioListeners];
+    [self listDevices];
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification
+{
+    [lockTimer invalidate];
+    [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
+    [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
+    for (NSUInteger i = 0; i < sizeof(lockSelectors) / sizeof(lockSelectors[0]); i++) {
+        AudioObjectPropertyAddress address = {lockSelectors[i], kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &address, callbackFunction, (__bridge void *)self);
+    }
+}
+
+- (NSArray<NSDictionary *> *)inputDevices
+{
+    AudioObjectPropertyAddress address = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &address, 0, NULL, &size) != noErr) return nil;
+    if (!size) return @[];
+    AudioDeviceID *devices = malloc(size);
+    if (!devices) return nil;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, &size, devices) != noErr) {
+        free(devices);
+        return nil;
+    }
+    NSMutableArray *inputs = [NSMutableArray array];
+    for (NSUInteger i = 0; i < size / sizeof(AudioDeviceID); i++) {
+        AudioDeviceID device = devices[i];
+        AudioObjectPropertyAddress property = {kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain};
+        UInt32 bytes = 0;
+        if (AudioObjectGetPropertyDataSize(device, &property, 0, NULL, &bytes) != noErr || !bytes) continue;
+        property.mScope = kAudioObjectPropertyScopeGlobal;
+        property.mSelector = kAudioDevicePropertyDeviceIsAlive;
+        UInt32 alive = 0; bytes = sizeof(alive);
+        if (AudioObjectGetPropertyData(device, &property, 0, NULL, &bytes, &alive) != noErr || !alive) continue;
+        property.mSelector = kAudioDevicePropertyDeviceUID;
+        CFStringRef uid = NULL; bytes = sizeof(uid);
+        OSStatus uidResult = AudioObjectGetPropertyData(device, &property, 0, NULL, &bytes, &uid);
+        NSString *uidString = CFBridgingRelease(uid);
+        if (uidResult != noErr || !uidString.length) continue;
+        property.mSelector = kAudioObjectPropertyName;
+        CFStringRef name = NULL; bytes = sizeof(name);
+        AudioObjectGetPropertyData(device, &property, 0, NULL, &bytes, &name);
+        NSString *nameString = CFBridgingRelease(name);
+        property.mSelector = kAudioDevicePropertyTransportType;
+        UInt32 transport = 0; bytes = sizeof(transport);
+        AudioObjectGetPropertyData(device, &property, 0, NULL, &bytes, &transport);
+        [inputs addObject:@{@"id": @(device), @"uid": uidString,
+                           @"name": nameString ?: @"Microphone",
+                           @"builtIn": @(transport == kAudioDeviceTransportTypeBuiltIn)}];
+    }
+    free(devices);
+    return inputs;
+}
+
+- (AudioDeviceID)systemInputDevice
+{
+    AudioObjectPropertyAddress address = {kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    AudioDeviceID device = kAudioDeviceUnknown;
+    UInt32 size = sizeof(device);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, &size, &device) != noErr) return kAudioDeviceUnknown;
+    return device;
+}
+
+- (OSStatus)setSystemInputDevice:(AudioDeviceID)device
+{
+    AudioObjectPropertyAddress address = {kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    return AudioObjectSetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, sizeof(device), &device);
+}
+
+- (void)rememberInput:(NSDictionary *)input
+{
+    preferredInputUID = input[@"uid"];
+    preferredInputName = input[@"name"];
+    [defaults setObject:preferredInputUID forKey:@"PreferredInputUID"];
+    [defaults setObject:preferredInputName forKey:@"PreferredInputName"];
+    [defaults removeObjectForKey:@"Device"];
+}
+
+- (BOOL)reconcileInputLock
+{
+    NSAssert([NSThread isMainThread], @"Microphone lock state belongs to the main thread");
+    NSArray *previousInputs = availableInputs;
+    AudioDeviceID previousID = forcedInputID;
+    NSString *previousStatus = lockStatus;
+    NSArray *inputs = [self inputDevices];
+    availableInputs = inputs ?: @[];
+    forcedInputID = kAudioDeviceUnknown;
+    NSDictionary *selected = nil;
+    if (preferredInputUID.length) {
+        for (NSDictionary *input in inputs) {
+            if ([input[@"uid"] isEqualToString:preferredInputUID]) { selected = input; break; }
+        }
+    } else {
+        // Migrate old settings only when the legacy ID is still an input.
+        AudioDeviceID legacyID = (AudioDeviceID)[defaults integerForKey:@"Device"];
+        for (NSDictionary *input in inputs) {
+            if ([input[@"id"] unsignedIntValue] == legacyID) { selected = input; break; }
+        }
+        if (!selected) {
+            for (NSDictionary *input in inputs) {
+                if ([input[@"builtIn"] boolValue]) { selected = input; break; }
+            }
+        }
+        if (selected) [self rememberInput:selected];
+    }
+    if (selected) forcedInputID = [selected[@"id"] unsignedIntValue];
+    lockStatus = nil;
+    if (paused) {
+        lockStatus = @"Microphone lock paused";
+    } else if (!inputs) {
+        lockStatus = @"Audio devices unavailable — retrying…";
+    } else if (!selected) {
+        lockStatus = preferredInputUID.length
+            ? [NSString stringWithFormat:@"Waiting for %@", preferredInputName ?: @"selected microphone"]
+            : @"Select a microphone to lock";
+    } else {
+        AudioDeviceID current = [self systemInputDevice];
+        if (current != forcedInputID) {
+            OSStatus result = [self setSystemInputDevice:forcedInputID];
+            if (result != noErr) {
+                lockStatus = [NSString stringWithFormat:@"Microphone lock failed (%d) — retrying…", result];
+                if (![lockStatus isEqualToString:previousStatus]) NSLog(@"%@", lockStatus);
+            } else if ([self systemInputDevice] != forcedInputID) {
+                lockStatus = @"Locking microphone — retrying…";
+            }
+        }
+    }
+    return previousID != forcedInputID || ![previousInputs isEqualToArray:availableInputs]
+        || !((previousStatus == lockStatus) || [previousStatus isEqualToString:lockStatus]);
+}
+
+- (void)pollInputLock
+{
+    if ([self reconcileInputLock]) [self rebuildMenu];
+}
+
+- (void)deviceSelected:(NSMenuItem *)item
+{
+    // Identify devices by UID, not their potentially duplicate display names.
+    for (NSDictionary *input in [self inputDevices]) {
+        if ([input[@"uid"] isEqual:item.representedObject]) {
+            [self rememberInput:input];
+            [self listDevices];
+            break;
+        }
+    }
 }
 
 
 - ( void ) listDevices
 {
     NSAssert([NSThread isMainThread], @"Audio menus must be rebuilt on the main thread");
-    [itemsToIDS removeAllObjects];
+    [self reconcileInputLock];
+    [self rebuildMenu];
+}
 
+- (void)rebuildMenu
+{
     NSDictionary *bundleInfo = [ [ NSBundle mainBundle] infoDictionary];
     NSString *versionString = [ NSString stringWithFormat : @"Version %@ (build %@)",
                                bundleInfo[ @"CFBundleShortVersionString" ],
@@ -201,207 +304,11 @@ OSStatus callbackFunction(  AudioObjectID inObjectID,
     [ menu addItem : [ NSMenuItem separatorItem ] ]; // A thin grey line
     [ menu addItemWithTitle : @"Locked microphone:" action : nil keyEquivalent : @"" ];
 
-    UInt32 propertySize;
-
-    AudioDeviceID dev_array[64];
-    int numberOfDevices = 0;
-    char deviceName[256];
-
-    // NEW: Get the size of the array of audio devices using AudioObjectGetPropertyDataSize
-    AudioObjectPropertyAddress devicesAddressSize = {
-        kAudioHardwarePropertyDevices,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    AudioObjectGetPropertyDataSize(
-        kAudioObjectSystemObject,
-        &devicesAddressSize,
-        0,
-        NULL,
-        &propertySize
-    );
-
-    // NEW: Get the array of audio devices using AudioObjectGetPropertyData
-    AudioObjectPropertyAddress devicesAddressData = {
-        kAudioHardwarePropertyDevices,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    AudioObjectGetPropertyData(
-        kAudioObjectSystemObject,
-        &devicesAddressData,
-        0,
-        NULL,
-        &propertySize,
-        dev_array
-    );
-
-    numberOfDevices = ( propertySize / sizeof( AudioDeviceID ) );
-
-    NSLog( @"devices found : %i" , numberOfDevices );
-
-    if ( forcedInputID < UINT32_MAX )
-    {
-
-        char found = 0;
-
-        for( int index = 0 ;
-                 index < numberOfDevices ;
-                 index++ )
-        {
-
-            if ( dev_array[ index] == forcedInputID ) found = 1;
-
-        }
-
-        if ( found == 0 )
-        {
-            NSLog( @"force input not found in device list" );
-            forcedInputID = UINT32_MAX;
-        }
-        else NSLog( @"force input found in device list" );
-
-    }
-
-
-    for( int index = 0 ;
-             index < numberOfDevices ;
-             index++ )
-    {
-
-        AudioDeviceID oneDeviceID = dev_array[ index ];
-
-        propertySize = 256;
-
-        // NEW: Use AudioObjectGetPropertyDataSize instead of AudioDeviceGetPropertyInfo
-        AudioObjectPropertyAddress streamsAddress = {
-            kAudioDevicePropertyStreams,
-            kAudioObjectPropertyScopeInput,
-            kAudioObjectPropertyElementMain
-        };
-        AudioObjectGetPropertyDataSize(
-            oneDeviceID,
-            &streamsAddress,
-            0,
-            NULL,
-            &propertySize
-        );
-
-        // if there are any input streams, then it is an input
-
-        if ( propertySize > 0 )
-        {
-
-            // get name
-
-            propertySize = 256;
-
-            // NEW: Use AudioObjectGetPropertyData instead of AudioDeviceGetProperty
-            AudioObjectPropertyAddress nameAddress = {
-                kAudioDevicePropertyDeviceName,
-                kAudioObjectPropertyScopeGlobal,
-                kAudioObjectPropertyElementMain
-            };
-            AudioObjectGetPropertyData(
-                oneDeviceID,
-                &nameAddress,
-                0,
-                NULL,
-                &propertySize,
-                deviceName
-            );
-
-            NSLog( @"found input device : %s  %u\n" , deviceName , (unsigned int)oneDeviceID );
-
-            NSString* nameStr = [ NSString stringWithUTF8String : deviceName ];
-
-            // Determine built-in by transport type instead of localized name
-            UInt32 transportType = 0;
-            UInt32 transportSize = sizeof(transportType);
-            AudioObjectPropertyAddress transportAddress = {
-                kAudioDevicePropertyTransportType,
-                kAudioObjectPropertyScopeGlobal,
-                kAudioObjectPropertyElementMain
-            };
-            if (AudioObjectGetPropertyData(oneDeviceID,
-                                           &transportAddress,
-                                           0,
-                                           NULL,
-                                           &transportSize,
-                                           &transportType) == noErr) {
-                if (transportType == kAudioDeviceTransportTypeBuiltIn && forcedInputID == UINT32_MAX) {
-                    // if there is no forced device yet, select built-in by default
-                    NSLog(@"setting forced device (built-in by transport): %s  %u\n", deviceName, (unsigned int)oneDeviceID);
-                    forcedInputID = oneDeviceID;
-                }
-            }
-
-            NSMenuItem* item = [ menu
-                addItemWithTitle : [ NSString stringWithUTF8String : deviceName ]
-                action : @selector(deviceSelected:)
-                keyEquivalent : @"" ];
-
-            if ( oneDeviceID == forcedInputID )
-            {
-                [ item setState : NSControlStateValueOn ];
-                NSLog( @"setting device selected : %s  %u\n" , deviceName , (unsigned int)oneDeviceID );
-            }
-
-            itemsToIDS[ nameStr ] = [ NSNumber numberWithUnsignedInt : oneDeviceID];
-
-        }
-
-    }
-
-    // get current input device
-
-    AudioDeviceID deviceID = kAudioDeviceUnknown;
-
-    // get the default output device
-    // if it is not the built in, change
-
-    // NEW: Use AudioObjectGetPropertyData instead of AudioHardwareGetProperty
-    AudioObjectPropertyAddress defaultInputAddress = {
-        kAudioHardwarePropertyDefaultInputDevice,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-
-    UInt32 dataSize = sizeof(deviceID);
-    AudioObjectGetPropertyData(
-        kAudioObjectSystemObject,
-        &defaultInputAddress,
-        0,
-        NULL,
-        &dataSize,
-        &deviceID
-    );
-
-    NSLog(@"default input device is %u", deviceID);
-
-    if ( !paused && forcedInputID != UINT32_MAX && deviceID != forcedInputID )
-    {
-
-        NSLog( @"forcing input device for default : %u" , forcedInputID );
-
-        UInt32 propertySize = sizeof(UInt32);
-        AudioObjectSetPropertyData(
-            kAudioObjectSystemObject,
-            &defaultInputAddress,
-            0,
-            NULL,
-            propertySize,
-            &forcedInputID
-        );
-
-        // show forcing
-
-        [ menu
-            insertItemWithTitle : @"locking..."
-            action : NULL
-            keyEquivalent : @""
-            atIndex : 2 ];
-
+    if (lockStatus) [menu addItemWithTitle:lockStatus action:nil keyEquivalent:@""];
+    for (NSDictionary *input in availableInputs) {
+        NSMenuItem *deviceItem = [menu addItemWithTitle:input[@"name"] action:@selector(deviceSelected:) keyEquivalent:@""];
+        deviceItem.representedObject = input[@"uid"];
+        deviceItem.state = [input[@"uid"] isEqualToString:preferredInputUID] ? NSControlStateValueOn : NSControlStateValueOff;
     }
 
     // --- microphone controls: mute + volume, shown right in the menu ---
@@ -508,7 +415,7 @@ OSStatus callbackFunction(  AudioObjectID inObjectID,
 // otherwise the current system default input.
 - ( AudioDeviceID ) currentInputDevice
 {
-    if ( forcedInputID != UINT32_MAX ) return forcedInputID;
+    if (forcedInputID != kAudioDeviceUnknown && forcedInputID != UINT32_MAX) return forcedInputID;
 
     AudioDeviceID dev = kAudioDeviceUnknown;
     AudioObjectPropertyAddress addr = {

@@ -5,12 +5,15 @@
 @interface AppDelegate (Testing)
 - (void)listDevices;
 @end
+extern void RunInputLockTests(void);
 extern OSStatus callbackFunction(AudioObjectID, UInt32, const AudioObjectPropertyAddress[], void *);
 
 @interface CallbackProbe : AppDelegate
 @property NSInteger refreshCount;
+@property NSInteger registrations;
 @end
 @implementation CallbackProbe
+- (void)registerAudioListeners { self.registrations++; }
 - (void)listDevices {
     NSCAssert([NSThread isMainThread], @"Callback touched UI off-main");
     self.refreshCount++;
@@ -32,6 +35,14 @@ int main(void) {
         }
         NSCAssert(probe.refreshCount == 101, @"Lost audio callbacks");
 
+        AudioObjectPropertyAddress restart = {kAudioHardwarePropertyServiceRestarted, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        callbackFunction(0, 1, &restart, (__bridge void *)probe);
+        deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+        while (probe.registrations == 0 && deadline.timeIntervalSinceNow > 0) {
+            [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        }
+        NSCAssert(probe.registrations == 1 && probe.refreshCount == 102, @"Audio service restart must re-register listeners and refresh");
+
         AppDelegate *delegate = [AppDelegate new];
         SPUStandardUpdaterController *updater = [[SPUStandardUpdaterController alloc]
             initWithStartingUpdater:NO updaterDelegate:nil userDriverDelegate:nil];
@@ -39,7 +50,7 @@ int main(void) {
         // Inspect real menus without changing the user's microphone or preferences.
         [delegate setValue:@YES forKey:@"paused"];
         [delegate setValue:@(UINT32_MAX) forKey:@"forcedInputID"];
-        [delegate setValue:[NSMutableDictionary dictionary] forKey:@"itemsToIDS"];
+
         for (int i = 0; i < 25; i++) {
             [delegate listDevices];
             NSMenu *menu = [delegate valueForKey:@"menu"];
@@ -59,7 +70,8 @@ int main(void) {
             }
             NSCAssert(volumeCount == 1, @"Duplicate/missing volume controls");
         }
-        NSLog(@"PASS: 101 serialized callbacks and 25 complete menus");
+        RunInputLockTests();
+        NSLog(@"PASS: 102 serialized callbacks (including audio service restart) and 25 complete menus");
     }
     return 0;
 }
