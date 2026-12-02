@@ -1,6 +1,6 @@
 # static — Keep your Mac's microphone input locked 🎙️
 
-**static** is a tiny macOS menu bar app that *pins* your microphone input so macOS can't silently switch it on you. Pick the mic you want once, and static keeps it static — for every app.
+**static** is a tiny macOS menu bar app that *pins* your microphone input so macOS can't silently switch it on you. Pick the mic you want once, and static keeps it static — for apps that follow the system default input.
 
 ## Why?
 
@@ -14,7 +14,7 @@ static keeps your input locked to the device you choose (for example, the built-
 
 ## Features
 
-- **Locked microphone selection.** Choose an input device once; static re-applies it whenever macOS tries to change it.
+- **Locked microphone selection.** Choose an input device once; static remembers its persistent device identity across reconnects and restarts. It reacts to input/device changes and wake, and checks every two seconds to recover missed notifications or retry transient failures. An unavailable selected microphone stays selected, with a waiting message, until it returns.
 - **Mute and volume from the menu.** Mute your microphone with one click and set its input level with a slider, right in the menu bar dropdown. The menu bar glyph switches to a slashed mic while you're muted.
 - **Locale-independent built-in mic detection.** static detects the built-in microphone using CoreAudio's transport type property (`kAudioDevicePropertyTransportType == kAudioDeviceTransportTypeBuiltIn`) instead of relying on localized device names, so it works in every language.
 - **Menu bar control.** A microphone icon lives in your menu bar — click it to see and switch input devices, mute, adjust volume, pause locking, or hide the icon.
@@ -40,6 +40,7 @@ Once launched, static appears as a microphone icon in your macOS menu bar.
 *   **Select a device** to lock it as the default audio input. static keeps that device selected even if macOS tries to switch to a Bluetooth headset mic — so your headphones stay on high-quality output.
 *   **Mute microphone** toggles the mute state of the locked input. The menu bar icon shows a slashed mic while muted.
 *   **Input volume** sets the microphone's input level with the slider.
+*   Apps with their own microphone selection must use **System Default** to follow static.
 *   **Pause** temporarily stops static from re-applying your choice.
 *   **Open at login** automatically launches static when your Mac starts up.
 

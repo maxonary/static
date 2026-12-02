@@ -11,5 +11,5 @@ trap 'rm -f "$test_binary"' EXIT
 clang -fobjc-arc -fmodules -I Static -F "$sparkle_dir" -framework Sparkle \
     -Wl,-rpath,"$sparkle_dir" \
     -framework Cocoa -framework CoreAudio -framework ServiceManagement \
-    Static/AppDelegate.m Tests/MenuRefreshTests.m -o "$test_binary"
+    Static/AppDelegate.m Tests/MenuRefreshTests.m Tests/InputLockTests.m -o "$test_binary"
 "$test_binary"
