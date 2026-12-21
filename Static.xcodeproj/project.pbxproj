@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+        A00200000000000000000001 /* Carbon.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A00200000000000000000002 /* Carbon.framework */; };
         A00100000000000000000001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = A00100000000000000000002 /* Sparkle */; };
 		3333F8A7219874D300816A9F /* AppDelegate.m in Sources */ = {isa = PBXBuildFile; fileRef = 3333F8A6219874D300816A9F /* AppDelegate.m */; };
 		3333F8A9219874D600816A9F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 3333F8A8219874D600816A9F /* Assets.xcassets */; };
@@ -18,6 +19,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+        A00200000000000000000002 /* Carbon.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Carbon.framework; path = System/Library/Frameworks/Carbon.framework; sourceTree = SDKROOT; };
 		3333F8A2219874D300816A9F /* Static.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Static.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		3333F8A5219874D300816A9F /* AppDelegate.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AppDelegate.h; sourceTree = "<group>"; };
 		3333F8A6219874D300816A9F /* AppDelegate.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = AppDelegate.m; sourceTree = "<group>"; };
@@ -39,6 +41,7 @@
 			buildActionMask = 2147483647;
 			files = (
                 A00100000000000000000001 /* Sparkle in Frameworks */,
+                A00200000000000000000001 /* Carbon.framework in Frameworks */,
 				4D5897FD2E2A4508007E14EF /* ServiceManagement.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -81,6 +84,7 @@
 		3333F8BA2198771700816A9F /* Frameworks */ = {
 			isa = PBXGroup;
 			children = (
+                A00200000000000000000002 /* Carbon.framework */,
 				4D5897FC2E2A4508007E14EF /* ServiceManagement.framework */,
 				335B96722199C07000F6D77B /* GBLaunchAtLogin */,
 				3333F8BB2198771700816A9F /* CoreAudio.framework */,

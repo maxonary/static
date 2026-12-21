@@ -10,6 +10,6 @@ test_binary=$(mktemp -t static-menu-tests)
 trap 'rm -f "$test_binary"' EXIT
 clang -fobjc-arc -fmodules -I Static -F "$sparkle_dir" -framework Sparkle \
     -Wl,-rpath,"$sparkle_dir" \
-    -framework Cocoa -framework CoreAudio -framework ServiceManagement \
-    Static/AppDelegate.m Tests/MenuRefreshTests.m Tests/InputLockTests.m -o "$test_binary"
+    -framework Cocoa -framework CoreAudio -framework ServiceManagement -framework Carbon -framework QuartzCore \
+    Static/AppDelegate.m Tests/MenuRefreshTests.m Tests/InputLockTests.m Tests/MuteShortcutTests.m -o "$test_binary"
 "$test_binary"
