@@ -1,5 +1,7 @@
 #import "AppDelegate.h"
 #import <CoreAudio/CoreAudio.h>
+#import <Carbon/Carbon.h>
+#import <QuartzCore/QuartzCore.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <Sparkle/Sparkle.h>
 
@@ -21,6 +23,13 @@
     NSMenuItem *muteItem;
     NSMenuItem *volumeLabelItem;
     NSSlider *volumeSlider;
+    EventHotKeyRef muteHotKey;
+    EventHandlerRef muteHotKeyHandler;
+    UInt32 muteHotKeyID;
+    OSStatus muteShortcutError;
+    NSPanel *muteConfirmation;
+    NSTextField *muteConfirmationLabel;
+    NSTimer *muteConfirmationTimer;
 }
 
 @property (weak) IBOutlet NSWindow *window;
@@ -29,9 +38,25 @@
 - (void)registerAudioListeners;
 - (void)pollInputLock;
 - (void)rebuildMenu;
+- (void)toggleMute:(NSMenuItem *)item;
+- (OSStatus)handleMuteHotKeyEvent:(EventRef)event;
+- (void)configureMuteShortcut;
+- (void)removeMuteShortcut;
+- (void)showMuteConfirmation:(NSString *)message;
+- (NSNumber *)inputMuteState:(AudioDeviceID)device;
 
 @end
 
+
+// Carbon sends a single release event after a held shortcut. Handling release
+// only avoids repeated toggles without observing global keystrokes or needing
+// Accessibility/Input Monitoring. This is standard F5, not a Dictation HID key.
+OSStatus StaticMuteHotKeyHandler(EventHandlerCallRef handler, EventRef event, void *context)
+{
+    return [(__bridge AppDelegate *)context handleMuteHotKeyEvent:event];
+}
+
+static const OSType StaticMuteHotKeySignature = 'StMu';
 
 @implementation AppDelegate
 
@@ -102,6 +127,7 @@ OSStatus callbackFunction(  AudioObjectID inObjectID,
     }];
     lockTimer.tolerance = 0.25;
     [[NSRunLoop mainRunLoop] addTimer:lockTimer forMode:NSRunLoopCommonModes];
+    [self configureMuteShortcut];
     [self listDevices];
 }
 
@@ -129,6 +155,9 @@ static const AudioObjectPropertySelector lockSelectors[] = {
 
 - (void)applicationWillTerminate:(NSNotification *)notification
 {
+    [self removeMuteShortcut];
+    [muteConfirmationTimer invalidate];
+    [muteConfirmation orderOut:nil];
     [lockTimer invalidate];
     [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
     [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
@@ -331,6 +360,8 @@ static const AudioObjectPropertySelector lockSelectors[] = {
         [ muteItem setEnabled : NO ];
     }
 
+    [menu addItem:[self muteShortcutMenuItem]];
+
     Float32 currentVol = [ self inputVolume : activeInput ];
 
     if ( currentVol >= 0 )
@@ -472,31 +503,43 @@ static const AudioObjectPropertySelector lockSelectors[] = {
     return NO;
 }
 
-- ( void ) setInputMuted : ( BOOL ) mute device : ( AudioDeviceID ) dev
+// A nullable read distinguishes an unavailable/mixed state from confirmed unmute.
+- (NSNumber *)inputMuteState:(AudioDeviceID)dev
+{
+    if (dev == kAudioDeviceUnknown) return nil;
+    AudioObjectPropertyAddress addr = {kAudioDevicePropertyMute, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain};
+    NSNumber *state = nil;
+    for (UInt32 channel = 0; channel <= 2; channel++) {
+        addr.mElement = channel;
+        if (!AudioObjectHasProperty(dev, &addr)) continue;
+        UInt32 value = 0, size = sizeof(value);
+        if (AudioObjectGetPropertyData(dev, &addr, 0, NULL, &size, &value) != noErr) return nil;
+        NSNumber *channelState = @(value != 0);
+        if (channel == kAudioObjectPropertyElementMain) return channelState;
+        if (state && ![state isEqual:channelState]) return nil;
+        state = channelState;
+    }
+    return state;
+}
+
+- (BOOL)setInputMuted:(BOOL)mute device:(AudioDeviceID)dev
 {
     UInt32 val = mute ? 1 : 0;
-    AudioObjectPropertyAddress addr = {
-        kAudioDevicePropertyMute,
-        kAudioObjectPropertyScopeInput,
-        kAudioObjectPropertyElementMain
-    };
-    Boolean settable = false;
-    if ( AudioObjectHasProperty( dev, &addr ) &&
-         AudioObjectIsPropertySettable( dev, &addr, &settable ) == noErr && settable )
-    {
-        AudioObjectSetPropertyData( dev, &addr, 0, NULL, sizeof( val ), &val );
-        return;
+    AudioObjectPropertyAddress addr = {kAudioDevicePropertyMute, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain};
+    BOOL wrote = NO, success = YES;
+    for (UInt32 channel = 0; channel <= 2; channel++) {
+        addr.mElement = channel;
+        if (!AudioObjectHasProperty(dev, &addr)) continue;
+        Boolean settable = false;
+        BOOL canWrite = AudioObjectIsPropertySettable(dev, &addr, &settable) == noErr && settable;
+        if (channel == kAudioObjectPropertyElementMain && !canWrite) continue;
+        if (!canWrite) { success = NO; continue; }
+        OSStatus result = AudioObjectSetPropertyData(dev, &addr, 0, NULL, sizeof(val), &val);
+        if (channel == kAudioObjectPropertyElementMain) return result == noErr;
+        wrote = YES;
+        if (result != noErr) success = NO;
     }
-    for ( UInt32 ch = 1; ch <= 2; ch++ )
-    {
-        addr.mElement = ch;
-        settable = false;
-        if ( AudioObjectHasProperty( dev, &addr ) &&
-             AudioObjectIsPropertySettable( dev, &addr, &settable ) == noErr && settable )
-        {
-            AudioObjectSetPropertyData( dev, &addr, 0, NULL, sizeof( val ), &val );
-        }
-    }
+    return wrote && success;
 }
 
 // Returns the input volume in 0..1, or -1 if the device exposes no volume control.
@@ -570,15 +613,162 @@ static const AudioObjectPropertySelector lockSelectors[] = {
 
 #pragma mark - Microphone control actions
 
-- ( void ) toggleMute : ( NSMenuItem* ) item
+- (void)toggleMute:(NSMenuItem *)item
 {
-    AudioDeviceID dev = [ self currentInputDevice ];
-    if ( ![ self deviceCanMute : dev ] ) return;
+    AudioDeviceID dev = [self currentInputDevice];
+    if (![self deviceCanMute:dev]) {
+        [self showMuteConfirmation:@"Microphone mute unavailable"];
+        return;
+    }
+    NSNumber *before = [self inputMuteState:dev];
+    if (!before) {
+        [self showMuteConfirmation:@"Cannot read microphone mute state"];
+        return;
+    }
+    BOOL requested = !before.boolValue;
+    BOOL success = [self setInputMuted:requested device:dev];
+    NSNumber *after = [self inputMuteState:dev];
+    // Never claim success based only on the requested state: hardware can reject
+    // a write or disappear between the write and read-back.
+    if (after) {
+        NSControlStateValue state = after.boolValue ? NSControlStateValueOn : NSControlStateValueOff;
+        item.state = state;
+        muteItem.state = state;
+    }
+    [self refreshStatusIcon];
+    [self showMuteConfirmation:(success && after && after.boolValue == requested)
+        ? (after.boolValue ? @"Microphone muted" : @"Microphone unmuted")
+        : @"Could not change microphone mute"];
+}
 
-    BOOL nowMuted = ![ self isInputMuted : dev ];
-    [ self setInputMuted : nowMuted device : dev ];
-    [ item setState : nowMuted ? NSControlStateValueOn : NSControlStateValueOff ];
-    [ self refreshStatusIcon ];
+#pragma mark - Global mute shortcut
+
+- (NSString *)muteShortcutChoice
+{
+    NSString *choice = [defaults stringForKey:@"MuteShortcut"];
+    return [@[@"f5", @"control-option-m", @"off"] containsObject:choice] ? choice : @"f5";
+}
+
+- (void)removeMuteShortcut
+{
+    if (muteHotKey) { UnregisterEventHotKey(muteHotKey); muteHotKey = NULL; }
+    if (muteHotKeyHandler) { RemoveEventHandler(muteHotKeyHandler); muteHotKeyHandler = NULL; }
+}
+
+- (void)configureMuteShortcut
+{
+    [self removeMuteShortcut];
+    muteShortcutError = noErr;
+    NSString *choice = [self muteShortcutChoice];
+    if ([choice isEqualToString:@"off"]) return;
+    EventTypeSpec eventType = {kEventClassKeyboard, kEventHotKeyReleased};
+    muteShortcutError = InstallEventHandler(GetApplicationEventTarget(), StaticMuteHotKeyHandler,
+        1, &eventType, (__bridge void *)self, &muteHotKeyHandler);
+    if (muteShortcutError != noErr) return;
+    // A fresh ID rejects queued events from a shortcut that has been replaced.
+    EventHotKeyID identifier = {StaticMuteHotKeySignature, ++muteHotKeyID};
+    BOOL isF5 = [choice isEqualToString:@"f5"];
+    muteShortcutError = RegisterEventHotKey(isF5 ? kVK_F5 : kVK_ANSI_M,
+        isF5 ? 0 : (controlKey | optionKey), identifier, GetApplicationEventTarget(), 0, &muteHotKey);
+    if (muteShortcutError != noErr) [self removeMuteShortcut];
+}
+
+- (OSStatus)handleMuteHotKeyEvent:(EventRef)event
+{
+    EventHotKeyID identifier = {0, 0};
+    if (!muteHotKey || GetEventClass(event) != kEventClassKeyboard || GetEventKind(event) != kEventHotKeyReleased
+        || GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL,
+            sizeof(identifier), NULL, &identifier) != noErr
+        || identifier.signature != StaticMuteHotKeySignature || identifier.id != muteHotKeyID) {
+        return eventNotHandledErr;
+    }
+    [self toggleMute:nil];
+    return noErr;
+}
+
+- (void)selectMuteShortcut:(NSMenuItem *)item
+{
+    [defaults setObject:item.representedObject forKey:@"MuteShortcut"];
+    [self configureMuteShortcut];
+    [self rebuildMenu];
+    if (muteShortcutError != noErr) [self showMuteConfirmation:@"Shortcut unavailable — choose another"];
+}
+
+- (NSMenuItem *)muteShortcutMenuItem
+{
+    NSMenuItem *parent = [[NSMenuItem alloc] initWithTitle:@"Mute shortcut" action:nil keyEquivalent:@""];
+    NSMenu *choices = [[NSMenu alloc] initWithTitle:parent.title];
+    NSArray *values = @[@"f5", @"control-option-m", @"off"];
+    NSArray *titles = @[@"F5 (may require Fn)", @"Control–Option–M", @"Off"];
+    for (NSUInteger i = 0; i < values.count; i++) {
+        NSMenuItem *item = [choices addItemWithTitle:titles[i] action:@selector(selectMuteShortcut:) keyEquivalent:@""];
+        item.target = self;
+        item.representedObject = values[i];
+        item.state = [[self muteShortcutChoice] isEqualToString:values[i]] ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    [choices addItem:NSMenuItem.separatorItem];
+    [choices addItemWithTitle:@"Dictation key: use Fn for standard F5" action:nil keyEquivalent:@""];
+    if (muteShortcutError != noErr) {
+        [choices addItemWithTitle:[NSString stringWithFormat:@"Unavailable (%d) — choose another or retry", muteShortcutError]
+            action:nil keyEquivalent:@""];
+    }
+    parent.submenu = choices;
+    return parent;
+}
+
+#pragma mark - Brief non-activating confirmation
+
+- (void)showMuteConfirmation:(NSString *)message
+{
+    if (!muteConfirmation) {
+        muteConfirmation = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 320, 56)
+            styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+            backing:NSBackingStoreBuffered defer:NO];
+        muteConfirmation.level = NSStatusWindowLevel;
+        muteConfirmation.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
+            | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorTransient;
+        muteConfirmation.hidesOnDeactivate = NO;
+        muteConfirmation.ignoresMouseEvents = YES;
+        muteConfirmation.opaque = NO;
+        muteConfirmation.backgroundColor = NSColor.clearColor;
+        muteConfirmation.hasShadow = YES;
+        NSVisualEffectView *background = [[NSVisualEffectView alloc] initWithFrame:muteConfirmation.contentView.bounds];
+        background.material = NSVisualEffectMaterialHUDWindow;
+        background.state = NSVisualEffectStateActive;
+        background.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        background.wantsLayer = YES;
+        background.layer.cornerRadius = 12;
+        background.layer.masksToBounds = YES;
+        muteConfirmation.contentView = background;
+        muteConfirmationLabel = [NSTextField labelWithString:@""];
+        muteConfirmationLabel.frame = NSMakeRect(12, 18, 296, 20);
+        muteConfirmationLabel.alignment = NSTextAlignmentCenter;
+        muteConfirmationLabel.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+        [background addSubview:muteConfirmationLabel];
+    }
+    muteConfirmationLabel.stringValue = message;
+    // Use the display under the pointer, including when the menu icon is hidden.
+    NSScreen *screen = NSScreen.mainScreen;
+    for (NSScreen *candidate in NSScreen.screens) {
+        if (NSPointInRect(NSEvent.mouseLocation, candidate.frame)) { screen = candidate; break; }
+    }
+    if (!screen) return;
+    NSRect visible = screen.visibleFrame;
+    [muteConfirmation setFrameTopLeftPoint:NSMakePoint(NSMaxX(visible) - 340, NSMaxY(visible) - 16)];
+    [muteConfirmation orderFrontRegardless];
+    [muteConfirmationTimer invalidate];
+    __weak AppDelegate *weakSelf = self;
+    muteConfirmationTimer = [NSTimer timerWithTimeInterval:1.6 repeats:NO block:^(NSTimer *timer) {
+        AppDelegate *delegate = weakSelf;
+        if (delegate) [delegate->muteConfirmation orderOut:nil];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:muteConfirmationTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)dealloc
+{
+    [self removeMuteShortcut];
+    [muteConfirmationTimer invalidate];
 }
 
 - ( void ) volumeChanged : ( NSSlider* ) slider

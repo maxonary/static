@@ -80,3 +80,74 @@ If you encounter any issues or have suggestions for improvements, please open an
 ## Credits
 
 static is a rebrand and continuation of the original *AirPods Sound Quality Fixer* by [Milan Toth (milgra)](https://github.com/milgra/airpodssoundqualityfixer), licensed under the terms in [LICENSE](LICENSE).
+
+## Global mute shortcut
+
+While static is running, press and **release F5** to toggle the same microphone
+mute control as the menu. A small, click-through confirmation appears at the top
+right of the display under the pointer for 1.6 seconds. It does not activate
+static or replace the existing menu bar indicator. Holding the shortcut does not
+repeatedly toggle mute. Failed writes and unavailable/unknown mute states show an
+error instead of claiming the microphone is muted.
+
+Choose **Mute shortcut → F5 (may require Fn)**, **Control–Option–M**, or **Off**
+in static's menu. The choice is saved across launches. Control–Option–M is the
+fallback if F5 is reserved or unavailable on your keyboard. A registration error
+appears in that submenu; select another choice, or select the same choice to retry
+after freeing a conflicting shortcut. Only the selected shortcut is registered.
+The shortcut also works while the menu bar icon is hidden; launch static again
+to reveal the menu.
+
+### F5 versus the physical microphone/Dictation key
+
+Apple keyboards can send either a standard function key or their special system
+action from the same physical key. Apple documents the microphone-marked key as
+[Dictation/Siri](https://support.apple.com/guide/macbook-pro/apdab672d5e9/mac),
+not microphone mute. With the usual keyboard configuration, hold **Fn/Globe and
+press F5** to send standard F5. If your existing settings already use standard
+function keys, F5 alone is sufficient. See Apple's
+[function key guidance](https://support.apple.com/102439).
+
+static registers standard F5 through the public Carbon `RegisterEventHotKey` API.
+It does **not** intercept the special Dictation/media-key event or change your
+keyboard or Dictation settings. Successful F5 registration does not prove that
+the bare microphone key sends F5 on a particular Mac. That requires a physical
+keyboard check. Use Fn/F5 or the menu-selectable fallback if the bare key starts
+Dictation. Hardware support for muting is unchanged: some microphones do not
+expose CoreAudio mute controls.
+
+No Accessibility, Input Monitoring, notification, or audio-recording permission
+is requested for this shortcut or confirmation. Extra permission alone does not
+turn a Dictation event into F5. Apple's public IOKit APIs can observe HID input
+(with [Input Monitoring for keyboard devices](https://developer.apple.com/forums/thread/804793));
+observation is not proof of safe, exclusive interception of the Dictation action.
+This build deliberately has no experimental HID/event-tap opt-in. Do not grant
+extra permissions to static for the bare Dictation key: that mode is not
+implemented or verified. A future implementation needs hardware validation of
+its event mapping, suppression of Dictation, and minimum permission requirements.
+
+### Validation on a Mac
+
+Build the app and run `Tests/run.sh` as above. The regression harness uses the real
+menu target/action and installed Carbon event handler with fake microphone I/O;
+it checks repeats, stale events, conflicts, saved settings, failure feedback, and
+the real confirmation panel's dismissal. It does not synthesize physical keys.
+Then launch `build/Build/Products/Debug/Static.app` and check:
+
+1. With another app focused, try F5 and Fn/F5, then hold/release for several seconds.
+   Each complete activation should toggle exactly once, retaining focus in the
+   other app. Test the microphone-marked key separately and note if it starts
+   Dictation instead; don't treat it as equivalent to F5.
+2. Select Control–Option–M and Off; relaunch and confirm the saved choice. Check
+   the original menu mute action and slashed menu bar glyph as well.
+3. Check muted/unmuted feedback at the top right in light/dark mode, full screen,
+   on each display, and with the menu icon hidden. Rapid activations should replace
+   the message and restart its timeout, never stack windows.
+4. Check an input without mute support and a disconnected input; no success
+   confirmation should appear for an unsuccessful change.
+
+PR CI builds the exact PR head as a universal macOS app and stores a zipped test
+build with build metadata. This development build is not Developer ID signed or
+notarized; it is separate from the existing signed stable release flow. Physical
+keyboard/Dictation behavior and real microphone hardware still require the manual
+checks above.

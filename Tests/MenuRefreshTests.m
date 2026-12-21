@@ -6,6 +6,7 @@
 - (void)listDevices;
 @end
 extern void RunInputLockTests(void);
+extern void RunMuteShortcutTests(void);
 extern OSStatus callbackFunction(AudioObjectID, UInt32, const AudioObjectPropertyAddress[], void *);
 
 @interface CallbackProbe : AppDelegate
@@ -71,6 +72,7 @@ int main(void) {
             NSCAssert(volumeCount == 1, @"Duplicate/missing volume controls");
         }
         RunInputLockTests();
+        RunMuteShortcutTests();
         NSLog(@"PASS: 102 serialized callbacks (including audio service restart) and 25 complete menus");
     }
     return 0;
