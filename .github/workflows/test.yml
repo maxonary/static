@@ -32,7 +32,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
           test -x "$APP_PATH/Contents/MacOS/Static"
           test -d "$APP_PATH/Contents/Frameworks/Sparkle.framework"
-          lipo -verify_arch arm64 x86_64 "$APP_PATH/Contents/MacOS/Static"
+          lipo "$APP_PATH/Contents/MacOS/Static" -verify_arch arm64 x86_64
           mkdir -p build/test-app
           {
             echo "Source commit: $SOURCE_COMMIT"
@@ -43,7 +43,7 @@ jobs:
           } > build/test-app/BUILD-INFO.txt
           ditto -c -k --keepParent "$APP_PATH" build/test-app/Static-test.app.zip
           unzip -t build/test-app/Static-test.app.zip
-          shasum -a 256 build/test-app/Static-test.app.zip > build/test-app/SHA256SUMS.txt
+          (cd build/test-app && shasum -a 256 Static-test.app.zip > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
           name: Static-test-${{ github.event.pull_request.head.sha || github.sha }}
