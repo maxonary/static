@@ -2,6 +2,14 @@
 
 **static** is a tiny macOS menu bar app that *pins* your microphone input so macOS can't silently switch it on you. Pick the mic you want once, and static keeps it static — for apps that follow the system default input.
 
+## Demo: one-key mute for ChatGPT SkyDive
+
+If your SkyDive session doesn't have a mute button or keyboard shortcut, Static can mute your Mac's selected microphone without leaving the session. In Karabiner-Elements, set **Function Keys → F5 → f5** for your keyboard, then select **Mute shortcut → F5** in Static. Press and release the physical microphone key to toggle mute. Static shows the new mic state in the upper-right corner.
+
+https://github.com/user-attachments/assets/8e2b7361-68c9-4369-82c9-e3efc576f521
+
+The clip shows Static's actual mute confirmation. Static controls the selected macOS input, not a SkyDive setting. Use the same input in ChatGPT (or leave it on **System Default** if offered). The remap replaces the key's normal Dictation action.
+
 ## Why?
 
 When you connect Bluetooth headphones (AirPods and friends), macOS often switches the **default audio input** to the headset's built-in microphone. That forces the Bluetooth link into the low-quality hands-free profile (HFP/SCO), so your **output** suddenly sounds muffled and tinny — and battery drains faster because the headset has to broadcast a mic stream back to your Mac.
